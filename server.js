@@ -5,119 +5,207 @@ const https = require('https');
 const app = express();
 const PORT = process.env.PORT || 3000;
 
-let botStatus = 'Initializing';
-let botInstance = null;
-let keepAliveTimer = null;
-let reconnectTimer = null;
-
-const CONFIG = {
+const SHARED_CONFIG = {
     host: '148.113.0.9',
     port: 25565,
-    serverDomain: 'sodium.mcsh.gg',
     username: 'SodiumGhost',
     version: '1.21.1',
-    reconnectDelay: 10000
+    checkTimeoutInterval: 30000
 };
 
-function log(msg) {
+const TARGETS = [
+    {
+        id: 'main-smp',
+        name: 'Main SMP',
+        serverDomain: 'sodium.mcsh.gg',
+        reconnectDelay: 10000,
+        startDelay: 0
+    },
+    {
+        id: 'skyblock-100',
+        name: 'Skyblock 100 Days',
+        serverDomain: 'minecraftskyblock.mcsh.gg',
+        reconnectDelay: 15000,
+        startDelay: 3000
+    }
+];
+
+function log(label, msg) {
     const time = new Date().toLocaleTimeString();
-    console.log(`[${time}] [KeepAliveBot] ${msg}`);
+    console.log(`[${time}] [KeepAliveBot:${label}] ${msg}`);
 }
 
-function createBot() {
-    if (reconnectTimer) {
-        clearTimeout(reconnectTimer);
-        reconnectTimer = null;
+process.on('uncaughtException', (err) => {
+    log('Process', `Uncaught exception kept alive: ${err && err.message ? err.message : err}`);
+});
+
+process.on('unhandledRejection', (reason) => {
+    log('Process', `Unhandled rejection kept alive: ${reason}`);
+});
+
+function createBotController(target) {
+    const state = {
+        id: target.id,
+        name: target.name,
+        serverDomain: target.serverDomain,
+        username: SHARED_CONFIG.username,
+        status: 'Initializing',
+        connected: false,
+        lastConnectedAt: null,
+        lastError: null,
+        reconnectAttempts: 0,
+        bot: null,
+        keepAliveTimer: null,
+        reconnectTimer: null
+    };
+
+    function scheduleReconnect() {
+        if (state.reconnectTimer) return;
+        state.reconnectTimer = setTimeout(() => {
+            state.reconnectTimer = null;
+            connect();
+        }, target.reconnectDelay);
     }
 
-    log(`Attempting connection to ${CONFIG.serverDomain} (${CONFIG.host}:${CONFIG.port}) as ${CONFIG.username}...`);
-    botStatus = `Connecting to ${CONFIG.serverDomain}...`;
-
-    try {
-        botInstance = mineflayer.createBot({
-            host: CONFIG.host,
-            port: CONFIG.port,
-            fakeHost: CONFIG.serverDomain,
-            username: CONFIG.username,
-            version: CONFIG.version,
-            checkTimeoutInterval: 30000
-        });
-    } catch (err) {
-        log(`Create error: ${err.message}. Retrying in ${CONFIG.reconnectDelay / 1000}s...`);
-        scheduleReconnect();
-        return;
-    }
-
-    botInstance.once('spawn', () => {
-        botStatus = 'ONLINE & Connected (Server Held Awake 24/7)';
-        log(`Successfully logged in and spawned! Server is now held awake 24/7.`);
-
-        if (keepAliveTimer) clearInterval(keepAliveTimer);
-        keepAliveTimer = setInterval(() => {
-            if (botInstance && botInstance.entity) {
-                try {
-                    botInstance.swingArm('right');
-                } catch (e) {}
-            }
-        }, 60000);
-    });
-
-    botInstance.on('kicked', (reason) => {
-        let reasonStr = '';
-        try {
-            reasonStr = typeof reason === 'string' ? reason : JSON.stringify(reason);
-        } catch (e) {
-            reasonStr = String(reason);
+    function cleanupAndReconnect() {
+        state.connected = false;
+        if (state.keepAliveTimer) {
+            clearInterval(state.keepAliveTimer);
+            state.keepAliveTimer = null;
         }
-        botStatus = `Kicked: ${reasonStr}`;
-        log(`Kicked / Disconnected: ${reasonStr}`);
-        cleanupAndReconnect();
-    });
-
-    botInstance.on('end', (reason) => {
-        botStatus = `Disconnected (${reason || 'ended'})`;
-        log(`Connection closed (${reason || 'ended'}). Reconnecting in ${CONFIG.reconnectDelay / 1000}s...`);
-        cleanupAndReconnect();
-    });
-
-    botInstance.on('error', (err) => {
-        botStatus = `Socket error: ${err.message}`;
-        log(`Socket / Protocol error: ${err.message}`);
-        cleanupAndReconnect();
-    });
-}
-
-function cleanupAndReconnect() {
-    if (keepAliveTimer) {
-        clearInterval(keepAliveTimer);
-        keepAliveTimer = null;
+        const activeBot = state.bot;
+        state.bot = null;
+        if (activeBot) {
+            try { activeBot.removeAllListeners(); } catch (e) {}
+            try {
+                if (activeBot._client && typeof activeBot._client.end === 'function') {
+                    activeBot._client.end();
+                }
+            } catch (e) {}
+            try { activeBot.quit(); } catch (e) {}
+        }
+        scheduleReconnect();
     }
-    if (botInstance) {
-        try { botInstance.removeAllListeners(); } catch (e) {}
-        try { botInstance.quit(); } catch (e) {}
-        botInstance = null;
+
+    function connect() {
+        if (state.reconnectTimer) {
+            clearTimeout(state.reconnectTimer);
+            state.reconnectTimer = null;
+        }
+
+        state.reconnectAttempts += 1;
+        state.connected = false;
+        state.status = `Connecting to ${target.serverDomain}...`;
+        log(target.name, `Attempting connection to ${target.serverDomain} (${SHARED_CONFIG.host}:${SHARED_CONFIG.port}) as ${SHARED_CONFIG.username}...`);
+
+        let bot;
+        try {
+            bot = mineflayer.createBot({
+                host: SHARED_CONFIG.host,
+                port: SHARED_CONFIG.port,
+                fakeHost: target.serverDomain,
+                username: SHARED_CONFIG.username,
+                version: SHARED_CONFIG.version,
+                checkTimeoutInterval: SHARED_CONFIG.checkTimeoutInterval
+            });
+            state.bot = bot;
+        } catch (err) {
+            state.lastError = err.message;
+            state.status = `Create error: ${err.message}`;
+            log(target.name, `Create error: ${err.message}. Retrying in ${target.reconnectDelay / 1000}s...`);
+            scheduleReconnect();
+            return;
+        }
+
+        bot.once('spawn', () => {
+            if (state.bot !== bot) return;
+            state.connected = true;
+            state.lastError = null;
+            state.reconnectAttempts = 0;
+            state.lastConnectedAt = new Date().toISOString();
+            state.status = 'ONLINE & Connected (Server Held Awake 24/7)';
+            log(target.name, `Successfully logged in and spawned! ${target.serverDomain} is now held awake 24/7.`);
+
+            if (state.keepAliveTimer) clearInterval(state.keepAliveTimer);
+            state.keepAliveTimer = setInterval(() => {
+                if (state.bot === bot && bot.entity) {
+                    try {
+                        bot.swingArm('right');
+                    } catch (e) {}
+                }
+            }, 60000);
+        });
+
+        bot.on('kicked', (reason) => {
+            if (state.bot !== bot) return;
+            let reasonStr = '';
+            try {
+                reasonStr = typeof reason === 'string' ? reason : JSON.stringify(reason);
+            } catch (e) {
+                reasonStr = String(reason);
+            }
+            state.lastError = reasonStr;
+            state.status = `Kicked: ${reasonStr}`;
+            log(target.name, `Kicked / Disconnected: ${reasonStr}`);
+            cleanupAndReconnect();
+        });
+
+        bot.on('end', (reason) => {
+            if (state.bot !== bot) return;
+            state.status = `Disconnected (${reason || 'ended'})`;
+            log(target.name, `Connection closed (${reason || 'ended'}). Reconnecting in ${target.reconnectDelay / 1000}s...`);
+            cleanupAndReconnect();
+        });
+
+        bot.on('error', (err) => {
+            if (state.bot !== bot) return;
+            state.lastError = err.message;
+            state.status = `Socket error: ${err.message}`;
+            log(target.name, `Socket / Protocol error: ${err.message}`);
+            cleanupAndReconnect();
+        });
     }
-    scheduleReconnect();
+
+    function start() {
+        if (target.startDelay > 0) {
+            state.status = `Waiting ${target.startDelay / 1000}s before initial connect...`;
+            setTimeout(connect, target.startDelay);
+        } else {
+            connect();
+        }
+    }
+
+    function snapshot() {
+        return {
+            id: state.id,
+            name: state.name,
+            server: state.serverDomain,
+            botUser: state.username,
+            connected: state.connected,
+            status: state.status,
+            lastConnectedAt: state.lastConnectedAt,
+            lastError: state.lastError,
+            reconnectAttempts: state.reconnectAttempts
+        };
+    }
+
+    return { start, snapshot };
 }
 
-function scheduleReconnect() {
-    if (reconnectTimer) return;
-    reconnectTimer = setTimeout(() => {
-        reconnectTimer = null;
-        createBot();
-    }, CONFIG.reconnectDelay);
+const controllers = TARGETS.map(createBotController);
+for (const controller of controllers) {
+    controller.start();
 }
 
-// Start bot
-createBot();
-
-// HTTP server for Glitch / UptimeRobot 24/7 keep-alive ping
 app.get('/', (req, res) => {
+    const bots = controllers.map((c) => c.snapshot());
+    const connectedCount = bots.filter((b) => b.connected).length;
     res.json({
         service: 'SodiumSMP 24/7 Keep-Alive Ghost Bot',
-        status: botStatus,
-        botUser: CONFIG.username,
-        server: CONFIG.serverDomain,
+        status: `${connectedCount}/${bots.length} servers held awake 24/7`,
+        botUser: SHARED_CONFIG.username,
+        server: bots.map((b) => b.server).join(', '),
+        bots,
         uptimeSeconds: Math.floor(process.uptime()),
         timestamp: new Date().toISOString()
     });
@@ -128,19 +216,20 @@ app.get('/health', (req, res) => {
 });
 
 app.listen(PORT, () => {
-    log(`Web health server listening on port ${PORT}`);
+    log('HTTP', `Web health server listening on port ${PORT}`);
 
     // Self-ping every 8 minutes to keep Render free tier awake 24/7 (15-minute idle limit)
     const SELF_URL = process.env.RENDER_EXTERNAL_URL || 'https://sodium-keepalive-bot.onrender.com';
     setInterval(() => {
         try {
             https.get(`${SELF_URL}/health`, (res) => {
-                log(`Self-ping keep-alive status: ${res.statusCode}`);
+                res.resume();
+                log('HTTP', `Self-ping keep-alive status: ${res.statusCode}`);
             }).on('error', (err) => {
-                log(`Self-ping error: ${err.message}`);
+                log('HTTP', `Self-ping error: ${err.message}`);
             });
         } catch (e) {
-            log(`Self-ping exception: ${e.message}`);
+            log('HTTP', `Self-ping exception: ${e.message}`);
         }
-    }, 8 * 60 * 1000); // 8 minutes
+    }, 8 * 60 * 1000);
 });
